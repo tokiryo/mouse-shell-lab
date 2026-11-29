@@ -48,4 +48,11 @@ Mouse Shell Lab は、Web 版（https://mouseshelllab.tokiryo.dev ）でマウ�
 
 ## クレジット / Attribution
 
+### サブディビジョン演算子
+
 アドイン同梱のサブディビジョン演算子（`operator_mirror.npz`, `operator_free.npz`）は Scout339 による「Mouse Shape Tester Megapack」（https://www.printables.com/model/113133-mouse-shape-tester-megapack ）に由来し、Creative Commons Attribution-ShareAlike 4.0 International（CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/ ）の下で提供されています。
+
+### 基板 3D モデル
+
+- **`OP1 8k v2 (有線)` 基板テンプレート**: tsuiha 氏による「egg op1 8k v2 pcb model」（https://www.printables.com/model/1759312-egg-op1-8k-v2-pcb-model ）
+- **`MCHOSE L7 (wh 21mm)`・`MCHOSE L7 (wh 23mm)` 基板テンプレート**: GMM（`u/gabesmousemods`）による Reddit 記事「come get your PCB models!」（https://www.reddit.com/r/MouseModding/comments/1qbibws/come_get_your_pcb_models/ ）
