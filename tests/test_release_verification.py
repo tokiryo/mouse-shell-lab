@@ -130,7 +130,32 @@ _busy = False
 _busy_lock = threading.Lock()
 
 
-def _http_json(method, path, body=None, timeout=2.0):
+class _BuildEventHandler(adsk.core.CustomEventHandler):
+    def notify(self, args: adsk.core.CustomEventArgs):
+        pass
+
+
+class _BuildJsonCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args: adsk.core.CommandCreatedEventArgs):
+        pass
+
+
+class _BuildJsonInputChangedHandler(adsk.core.InputChangedEventHandler):
+    def notify(self, args: adsk.core.InputChangedEventArgs):
+        pass
+
+
+class _BuildJsonValidateHandler(adsk.core.ValidateInputsEventHandler):
+    def notify(self, args: adsk.core.ValidateInputsEventArgs):
+        pass
+
+
+class _BuildJsonExecuteHandler(adsk.core.CommandEventHandler):
+    def notify(self, args: adsk.core.CommandEventArgs) -> adsk.fusion.Design:
+        pass
+
+
+def _http_json(method, path, payload=None, timeout=2.0):
     return {}
 
 
@@ -145,7 +170,7 @@ def _poll_loop():
         with _busy_lock:
             is_busy = _busy
         try:
-            res = _http_json("GET", "/api/fusion/next-job", timeout=2.0)
+            res = _http_json("GET", "/api/fusion/next-job", payload=None, timeout=2.0)
             job = res.get("job") if isinstance(res, dict) else None
             if job and not is_busy and _app is not None:
                 with _busy_lock:
@@ -405,6 +430,26 @@ class TestReleaseZipVerification(unittest.TestCase):
         res = _by_id(verifier.verify_release_zip(zp))
         self.assertIn("zip.safe_paths", res)
         self.assertFalse(res["zip.safe_paths"].passed)
+
+    def test_zip_slip_backslash_traversal_rejected(self):
+        for idx, bad_name in enumerate((r"..\escape.txt", r"MouseShellLab\..\..\escape.txt")):
+            zp = _build_synthetic_zip(
+                self.tmp_dir / f"zipslip_bs_{idx}.zip",
+                extra_entries=((bad_name, b"nope", 0o100644),),
+            )
+            res = _by_id(verifier.verify_release_zip(zp))
+            self.assertIn("zip.safe_paths", res)
+            self.assertFalse(res["zip.safe_paths"].passed, f"Expected {bad_name!r} to be rejected")
+
+    def test_zip_slip_windows_drive_letter_rejected(self):
+        for idx, bad_name in enumerate(("C:/Windows/evil.txt", r"C:\evil.txt", "D:relative.txt")):
+            zp = _build_synthetic_zip(
+                self.tmp_dir / f"zipslip_drv_{idx}.zip",
+                extra_entries=((bad_name, b"nope", 0o100644),),
+            )
+            res = _by_id(verifier.verify_release_zip(zp))
+            self.assertIn("zip.safe_paths", res)
+            self.assertFalse(res["zip.safe_paths"].passed, f"Expected {bad_name!r} to be rejected")
 
     def test_cli_exit_codes_and_json_output(self):
         good_zip = _build_synthetic_zip(self.tmp_dir / "good.zip")

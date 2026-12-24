@@ -24,13 +24,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable, List, Optional, Sequence
 
 BUNDLE_ROOT = "MouseShellLab"
@@ -237,27 +238,23 @@ import types
 addin_dir = sys.argv[1]
 sys.path.insert(0, addin_dir)
 
-# Minimal stub for Autodesk Fusion API so MouseShellLab.py can be imported headless.
-adsk_mod = types.ModuleType("adsk")
-core_mod = types.ModuleType("adsk.core")
-fusion_mod = types.ModuleType("adsk.fusion")
-
-
+# Minimal stub for Autodesk Fusion API so MouseShellLab.py can be imported headless
+# across Python <= 3.13 (eager annotation evaluation) and Python 3.14+ (PEP 649).
 class _StubHandler:
     def __init__(self):
         pass
 
 
-for name in (
-    "CustomEventHandler",
-    "CommandCreatedEventHandler",
-    "CommandEventHandler",
-    "InputChangedEventHandler",
-    "ValidateInputsEventHandler",
-    "Application",
-    "UserInterface",
-):
-    setattr(core_mod, name, _StubHandler)
+class _StubModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _StubHandler
+
+
+adsk_mod = _StubModule("adsk")
+core_mod = _StubModule("adsk.core")
+fusion_mod = _StubModule("adsk.fusion")
 
 adsk_mod.core = core_mod
 adsk_mod.fusion = fusion_mod
@@ -303,9 +300,9 @@ def run_fire_scenario(label, fire_impl):
     mod._app = _FakeApp()
     mod._busy = False
     mod._stop_event = _OneShotStopEvent()
-    mod._http_json = lambda method, path, body=None, timeout=2.0: {"job": {"id": f"job-{label}", "config": {}}}
+    mod._http_json = lambda method, path, *args, **kwargs: {"job": {"id": f"job-{label}", "config": {}}}
     if hasattr(mod, "_post_report"):
-        mod._post_report = lambda job_id, report: reports.append((job_id, report))
+        mod._post_report = lambda *args, **kwargs: reports.append((args, kwargs))
 
     try:
         mod._poll_loop()
@@ -332,11 +329,22 @@ class CheckResult:
     details: List[str]
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
 def _check_zip_safe_paths(zf: zipfile.ZipFile) -> List[str]:
     bad: List[str] = []
     for info in zf.infolist():
         name = info.filename
-        if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
+        normalized = name.replace("\\", "/")
+        parts = PurePosixPath(normalized).parts
+        if (
+            "\x00" in name
+            or name.startswith("\\")
+            or normalized.startswith("/")
+            or _WINDOWS_DRIVE_RE.match(normalized) is not None
+            or ".." in parts
+        ):
             bad.append(f"Unsafe archive path: {name!r}")
     return bad
 
