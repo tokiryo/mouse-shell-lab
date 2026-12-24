@@ -1,0 +1,81 @@
+Mouse Shell Lab — License
+
+This file specifies the license terms for this repository (`tokiryo/mouse-shell-lab`) and the distributed `MouseShellLab.zip` Autodesk Fusion add-in package, distinguishing between:
+
+(a) repository documentation, verification scripts, tests, and Mouse Shell Lab add-in code;
+(b) bundled Mouse Shape Lab (MSL) subdivision operator assets under CC BY-SA 4.0;
+(c) bundled third-party PCB 3D model assets subject to their respective original authors' terms.
+
+================================================================================
+1. Repository & Add-in Code (MIT License)
+================================================================================
+
+Applies to all documentation, scripts, tests, and Mouse Shell Lab add-in source code in this repository and in `MouseShellLab.zip`, excluding the third-party assets listed in Sections 2 and 3.
+
+MIT License
+
+Copyright (c) 2026 tokiryo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+2. Bundled Subdivision Operators (CC BY-SA 4.0)
+================================================================================
+
+Applies to the following files:
+- `MouseShellLab/gui/assets/msl/operator_mirror.npz`
+- `MouseShellLab/gui/assets/msl/operator_free.npz`
+- `MouseShellLab/gui/assets/msl/ATTRIBUTION.txt`
+
+Attribution:
+Derived from "Mouse Shape Tester Megapack" by Scout339
+(https://www.printables.com/model/113133-mouse-shape-tester-megapack),
+modified and exported via Mouse Shape Lab.
+
+License:
+Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Notice:
+These files are NOT relicensed under the MIT License. Any redistribution or
+derivative work based on these assets must comply with CC BY-SA 4.0, including
+proper attribution and the ShareAlike requirement.
+
+================================================================================
+3. Bundled Third-Party PCB 3D Models
+================================================================================
+
+Applies to bundled PCB hardware templates under `MouseShellLab/boards/*/assets/`:
+
+- `OP1 8k v2 (有線)` (`MouseShellLab/boards/op1_8kv2/assets/hardware.f3d`):
+  "egg op1 8k v2 pcb model" by tsuiha
+  https://www.printables.com/model/1759312-egg-op1-8k-v2-pcb-model
+
+- `MCHOSE L7 (wh 21mm)` and `MCHOSE L7 (wh 23mm)`
+  (`MouseShellLab/boards/mchose_l7/assets/hardware.f3d`,
+   `MouseShellLab/boards/mchose_l7_wh23/assets/hardware.f3d`):
+  "come get your PCB models!" by GMM (`u/gabesmousemods`)
+  https://www.reddit.com/r/MouseModding/comments/1qbibws/come_get_your_pcb_models/
+
+- `Scyrox V6` (`MouseShellLab/boards/scyrox_v6/assets/hardware.f3d`):
+  bundled Scyrox V6 PCB template
+
+Notice:
+These third-party assets remain subject to their respective original authors'
+licenses and terms and are excluded from the MIT License in Section 1.
