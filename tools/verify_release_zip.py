@@ -54,25 +54,32 @@ FORBIDDEN_README_PATTERNS = (
     "tools/package_fusion_addin.py",
 )
 
-_ADDIN_HELPERS_PROBE = r'''
+_PROBE_PREAMBLE = r'''
 import json
+import sys
+
+# Reserve the original stdout for the result, including during module import.
+sys.stdout = sys.stderr
+
+def emit(data):
+    print(json.dumps(data), file=sys.__stdout__)
+
+sys.path.insert(0, sys.argv[1])
+'''
+
+_ADDIN_HELPERS_PROBE = _PROBE_PREAMBLE + r'''
 import math
 import os
-import sys
 import tempfile
 import traceback
-
-addin_dir = sys.argv[1]
-sys.path.insert(0, addin_dir)
 
 results = {"board_validation": [], "null_and_malformed_params": []}
 
 try:
     import addin_helpers
 except Exception as exc:
-    print(json.dumps({
-        "import_error": f"Failed to import addin_helpers: {exc}\n{traceback.format_exc()}"
-    }))
+    error = f"Failed to import addin_helpers: {exc}\n{traceback.format_exc()}"
+    emit({key: [error] for key in results})
     sys.exit(0)
 
 
@@ -225,18 +232,12 @@ finally:
     except OSError:
         pass
 
-print(json.dumps(results, ensure_ascii=False))
+emit(results)
 '''
 
-_POLL_LOOP_PROBE = r'''
-import json
-import sys
-import threading
+_POLL_LOOP_PROBE = _PROBE_PREAMBLE + r'''
 import traceback
 import types
-
-addin_dir = sys.argv[1]
-sys.path.insert(0, addin_dir)
 
 # Minimal stub for Autodesk Fusion API so MouseShellLab.py can be imported headless
 # across Python <= 3.13 (eager annotation evaluation) and Python 3.14+ (PEP 649).
@@ -266,11 +267,11 @@ errors = []
 try:
     import MouseShellLab as mod
 except Exception as exc:
-    print(json.dumps({"errors": [f"Failed to import MouseShellLab.py: {exc}\n{traceback.format_exc()}"]}))
+    emit({"errors": [f"Failed to import MouseShellLab.py: {exc}\n{traceback.format_exc()}"]})
     sys.exit(0)
 
 if not hasattr(mod, "_poll_loop"):
-    print(json.dumps({"errors": ["MouseShellLab.py does not define _poll_loop"]}))
+    emit({"errors": ["MouseShellLab.py does not define _poll_loop"]})
     sys.exit(0)
 
 
@@ -290,17 +291,21 @@ class _OneShotStopEvent:
 
 
 def run_fire_scenario(label, fire_impl):
+    job_id = f"job-{label}"
+    calls = []
+
     class _FakeApp:
         activeDocument = None
 
         def fireCustomEvent(self, event_id, payload):
+            calls.append((event_id, payload, mod._busy))
             return fire_impl(event_id, payload)
 
     reports = []
     mod._app = _FakeApp()
     mod._busy = False
     mod._stop_event = _OneShotStopEvent()
-    mod._http_json = lambda method, path, *args, **kwargs: {"job": {"id": f"job-{label}", "config": {}}}
+    mod._http_json = lambda method, path, *args, **kwargs: {"job": {"id": job_id, "config": {}}}
     if hasattr(mod, "_post_report"):
         mod._post_report = lambda *args, **kwargs: reports.append((args, kwargs))
 
@@ -310,14 +315,29 @@ def run_fire_scenario(label, fire_impl):
         errors.append(f"{label}: _poll_loop raised uncaught {type(exc).__name__}: {exc}")
         return
 
-    if mod._busy:
-        errors.append(f"{label}: _busy remained True after fireCustomEvent failure")
+    if len(calls) != 1:
+        errors.append(f"{label}: expected one fireCustomEvent call, got {len(calls)}")
+        return
+    event_id, payload, busy = calls[0]
+    if not event_id or event_id != getattr(mod, "EVENT_ID", None):
+        errors.append(f"{label}: unexpected fireCustomEvent ID {event_id!r}")
+    try:
+        job = json.loads(payload)
+    except (TypeError, ValueError, RecursionError) as exc:
+        errors.append(f"{label}: invalid fireCustomEvent payload: {exc}")
+    else:
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            errors.append(f"{label}: expected fireCustomEvent payload for {job_id}")
+    if busy is not True:
+        errors.append(f"{label}: _busy was not True during fireCustomEvent")
+    if mod._busy is not False:
+        errors.append(f"{label}: _busy was not False after fireCustomEvent failure")
 
 
 run_fire_scenario("fire_raises", lambda eid, payload: (_ for _ in ()).throw(RuntimeError("simulated fire failure")))
 run_fire_scenario("fire_returns_false", lambda eid, payload: False)
 
-print(json.dumps({"errors": errors}, ensure_ascii=False))
+emit({"errors": errors})
 '''
 
 
@@ -347,6 +367,30 @@ def _check_zip_safe_paths(zf: zipfile.ZipFile) -> List[str]:
         ):
             bad.append(f"Unsafe archive path: {name!r}")
     return bad
+
+
+def _run_probe(code: str, addin_dir: Path, keys: Sequence[str]) -> dict[str, List[str]]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(addin_dir)],
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            diagnostic = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(diagnostic or f"No probe result (exit code {proc.returncode})")
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        for key in keys:
+            errors = data.get(key)
+            if not isinstance(errors, list) or not all(isinstance(e, str) for e in errors):
+                raise ValueError(f"Expected a list of errors for {key!r}")
+        return data
+    except subprocess.TimeoutExpired as exc:
+        return {key: [f"Probe timed out after {exc.timeout} seconds"] for key in keys}
+    except (ValueError, RecursionError) as exc:
+        return {key: [f"Probe failed: {exc}"] for key in keys}
 
 
 def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EXPECTED_BOARDS) -> List[CheckResult]:
@@ -396,9 +440,12 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
                 )
             try:
                 manifest_data = json.loads(zf.read(manifest_path).decode("utf-8"))
-                for key in ("autodeskProduct", "type", "version", "supportedOS"):
-                    if key not in manifest_data:
-                        attr_issues.append(f"{manifest_path}: missing required JSON key {key!r}")
+                if not isinstance(manifest_data, dict):
+                    attr_issues.append(f"{manifest_path}: root must be a JSON object")
+                else:
+                    for key in ("autodeskProduct", "type", "version", "supportedOS"):
+                        if key not in manifest_data:
+                            attr_issues.append(f"{manifest_path}: missing required JSON key {key!r}")
             except Exception as exc:
                 attr_issues.append(f"{manifest_path}: invalid JSON ({exc})")
 
@@ -499,62 +546,35 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
             addin_dir = Path(tmpdir) / BUNDLE_ROOT
 
             # Probe addin_helpers.py
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", _ADDIN_HELPERS_PROBE, str(addin_dir)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
+            probe_data = _run_probe(
+                _ADDIN_HELPERS_PROBE, addin_dir, ("board_validation", "null_and_malformed_params")
             )
-            if proc.returncode != 0 or not proc.stdout.strip():
-                err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-                results.append(CheckResult("addin.board_validation", False, "addin_helpers probe failed", [err_msg]))
-                results.append(CheckResult("addin.null_and_malformed_params", False, "addin_helpers probe failed", [err_msg]))
-            else:
-                probe_data = json.loads(proc.stdout)
-                if "import_error" in probe_data:
-                    ie = [probe_data["import_error"]]
-                    results.append(CheckResult("addin.board_validation", False, "Could not import addin_helpers.py", ie))
-                    results.append(CheckResult("addin.null_and_malformed_params", False, "Could not import addin_helpers.py", ie))
-                else:
-                    bv_errs = probe_data.get("board_validation") or []
-                    results.append(CheckResult(
-                        "addin.board_validation",
-                        not bv_errs,
-                        "Board ID validation (scyrox_v6 accept + unknown/non-string reject) passed"
-                        if not bv_errs else f"Board ID validation failed ({len(bv_errs)} issue(s))",
-                        bv_errs,
-                    ))
-                    np_errs = probe_data.get("null_and_malformed_params") or []
-                    results.append(CheckResult(
-                        "addin.null_and_malformed_params",
-                        not np_errs,
-                        "Null and malformed JSON parameter handling passed without uncaught exceptions"
-                        if not np_errs else f"Null/malformed param handling failed ({len(np_errs)} issue(s))",
-                        np_errs,
-                    ))
+            bv_errs = probe_data["board_validation"]
+            results.append(CheckResult(
+                "addin.board_validation",
+                not bv_errs,
+                "Board ID validation (scyrox_v6 accept + unknown/non-string reject) passed"
+                if not bv_errs else f"Board ID validation failed ({len(bv_errs)} issue(s))",
+                bv_errs,
+            ))
+            np_errs = probe_data["null_and_malformed_params"]
+            results.append(CheckResult(
+                "addin.null_and_malformed_params",
+                not np_errs,
+                "Null and malformed JSON parameter handling passed without uncaught exceptions"
+                if not np_errs else f"Null/malformed param handling failed ({len(np_errs)} issue(s))",
+                np_errs,
+            ))
 
             # Probe MouseShellLab.py _poll_loop fireCustomEvent _busy guard
-            proc2 = subprocess.run(
-                [sys.executable, "-I", "-c", _POLL_LOOP_PROBE, str(addin_dir)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc2.returncode != 0 or not proc2.stdout.strip():
-                err_msg = (proc2.stderr or proc2.stdout or f"exit code {proc2.returncode}").strip()
-                results.append(CheckResult("addin.fire_custom_event_busy_guard", False, "_poll_loop probe failed", [err_msg]))
-            else:
-                poll_data = json.loads(proc2.stdout)
-                poll_errs = poll_data.get("errors") or []
-                results.append(CheckResult(
-                    "addin.fire_custom_event_busy_guard",
-                    not poll_errs,
-                    "_poll_loop resets _busy on fireCustomEvent exception and False return"
-                    if not poll_errs else f"_busy lock guard failed ({len(poll_errs)} issue(s))",
-                    poll_errs,
-                ))
+            poll_errs = _run_probe(_POLL_LOOP_PROBE, addin_dir, ("errors",))["errors"]
+            results.append(CheckResult(
+                "addin.fire_custom_event_busy_guard",
+                not poll_errs,
+                "_poll_loop resets _busy on fireCustomEvent exception and False return"
+                if not poll_errs else f"_busy lock guard failed ({len(poll_errs)} issue(s))",
+                poll_errs,
+            ))
 
     return results
 

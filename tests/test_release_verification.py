@@ -23,6 +23,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -261,6 +262,7 @@ def _build_synthetic_zip(
     *,
     boards=verifier.EXPECTED_BOARDS,
     manifest_mode: int = 0o100644,
+    manifest_text: str | None = None,
     readme_text: str = GOOD_README,
     include_license: bool = True,
     license_text: str = GOOD_LICENSE,
@@ -269,9 +271,11 @@ def _build_synthetic_zip(
     extra_entries=(),
 ) -> Path:
     root = verifier.BUNDLE_ROOT
+    if manifest_text is None:
+        manifest_text = GOOD_MANIFEST
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         _write_zip_entry(zf, f"{root}/MouseShellLab.py", addin_main_code.encode("utf-8"))
-        _write_zip_entry(zf, f"{root}/MouseShellLab.manifest", GOOD_MANIFEST.encode("utf-8"), mode=manifest_mode)
+        _write_zip_entry(zf, f"{root}/MouseShellLab.manifest", manifest_text.encode("utf-8"), mode=manifest_mode)
         _write_zip_entry(zf, f"{root}/addin_helpers.py", addin_helpers_code.encode("utf-8"))
         _write_zip_entry(zf, f"{root}/README.md", readme_text.encode("utf-8"))
         if include_license:
@@ -312,6 +316,15 @@ class TestReleaseZipVerification(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def _verify_json(self, **bundle):
+        zp = _build_synthetic_zip(self.tmp_dir / "case.zip", **bundle)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = verifier.main([str(zp), "--json"])
+        report = json.loads(buf.getvalue())
+        self.assertEqual(rc, 0 if report["ok"] else 1)
+        return {r["check_id"]: r["details"] for r in report["checks"] if not r["passed"]}
+
     def test_fixed_bundle_passes_all_checks(self):
         zp = _build_synthetic_zip(self.tmp_dir / "MouseShellLab_fixed.zip")
         results = verifier.verify_release_zip(zp)
@@ -342,6 +355,20 @@ class TestReleaseZipVerification(unittest.TestCase):
             "addin.fire_custom_event_busy_guard",
         ):
             self.assertFalse(res[cid].passed, f"Expected {cid} to fail on broken v2.0.0-style archive")
+
+    def test_manifest_requires_json_object(self):
+        keys = ["autodeskProduct", "type", "version", "supportedOS"]
+        for root in (keys, " ".join(keys), None, True, 42):
+            with self.subTest(root=root):
+                failures = self._verify_json(manifest_text=json.dumps(root))
+                self.assertEqual(set(failures), {"zip.manifest_attr"})
+                self.assertIn("JSON object", failures["zip.manifest_attr"][0])
+
+    def test_manifest_object_still_requires_keys(self):
+        manifest = json.loads(GOOD_MANIFEST)
+        del manifest["version"]
+        failures = self._verify_json(manifest_text=json.dumps(manifest))
+        self.assertIn("version", failures["zip.manifest_attr"][0])
 
     def test_manifest_missing_s_ifreg_fails(self):
         zp = _build_synthetic_zip(self.tmp_dir / "bad_manifest.zip", manifest_mode=0o600)
@@ -405,6 +432,64 @@ class TestReleaseZipVerification(unittest.TestCase):
         )
         res = _by_id(verifier.verify_release_zip(zp))
         self.assertFalse(res["addin.null_and_malformed_params"].passed)
+
+    def test_poll_loop_must_fire_once_for_the_expected_job_in_each_scenario(self):
+        fire = "_app.fireCustomEvent(EVENT_ID, json.dumps(job, ensure_ascii=False))"
+        for case, replacement in (
+            ("no event", "False"),
+            ("wrong event", fire.replace("EVENT_ID", "'other'")),
+            ("wrong job", fire.replace("job", "{'id': 'other'}")),
+            ("invalid JSON", "_app.fireCustomEvent(EVENT_ID, 'invalid')"),
+            ("non-object", "_app.fireCustomEvent(EVENT_ID, '[]')"),
+            ("duplicate", f"{fire} or {fire}"),
+        ):
+            with self.subTest(case=case):
+                code = FIXED_ADDIN_MAIN.replace(fire, replacement)
+                failures = self._verify_json(addin_main_code=code)
+                self.assertEqual(set(failures), {"addin.fire_custom_event_busy_guard"})
+                details = failures["addin.fire_custom_event_busy_guard"]
+                self.assertTrue(any("fire_returns_false" in d for d in details), details)
+                self.assertEqual(any("fire_raises" in d for d in details), case != "duplicate")
+
+    def test_no_op_poll_loop_fails_both_scenarios(self):
+        failures = self._verify_json(addin_main_code=FIXED_ADDIN_MAIN + "\ndef _poll_loop(): pass\n")
+        details = failures["addin.fire_custom_event_busy_guard"]
+        self.assertTrue(any("fire_raises" in d for d in details))
+        self.assertTrue(any("fire_returns_false" in d for d in details))
+
+    def test_poll_loop_must_set_busy_before_firing(self):
+        code = FIXED_ADDIN_MAIN.replace("_busy = True", "_busy = False")
+        failures = self._verify_json(addin_main_code=code)
+        self.assertIn("addin.fire_custom_event_busy_guard", failures)
+
+    def test_module_logs_do_not_corrupt_probe_results(self):
+        helpers = "print('helpers loaded')\n" + FIXED_ADDIN_HELPERS.replace(
+            "    with open(", "    print('checking config')\n    with open("
+        )
+        main = "print('addin loaded')\n" + FIXED_ADDIN_MAIN.replace(
+            "    global _busy", "    print('polling')\n    global _busy"
+        )
+        self.assertEqual(self._verify_json(addin_helpers_code=helpers, addin_main_code=main), {})
+
+    def test_logs_do_not_hide_import_failures(self):
+        code = "print('loading')\nraise RuntimeError('broken import')"
+        failures = self._verify_json(addin_helpers_code=code, addin_main_code=code)
+        self.assertEqual(len(failures), 3)
+        for details in failures.values():
+            self.assertIn("broken import", details[0])
+
+    def test_invalid_probe_results_are_reported_per_check(self):
+        for probe, checks in (
+            ("_ADDIN_HELPERS_PROBE", {"addin.board_validation", "addin.null_and_malformed_params"}),
+            ("_POLL_LOOP_PROBE", {"addin.fire_custom_event_busy_guard"}),
+        ):
+            for output in ("not JSON", "[]", "{}", ""):
+                code = f"import os; os.write(1, {output.encode()!r})"
+                with self.subTest(probe=probe, output=output), patch.object(verifier, probe, code):
+                    failures = self._verify_json()
+                    self.assertEqual(set(failures), checks)
+                    for details in failures.values():
+                        self.assertTrue(details)
 
     def test_fire_custom_event_exception_busy_leak_fails(self):
         zp = _build_synthetic_zip(
