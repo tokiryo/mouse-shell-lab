@@ -62,6 +62,8 @@ import sys
 import tempfile
 import traceback
 
+# Reserve the original stream for the result, including on early import failure.
+sys.stdout = sys.stderr
 addin_dir = sys.argv[1]
 sys.path.insert(0, addin_dir)
 
@@ -72,7 +74,7 @@ try:
 except Exception as exc:
     print(json.dumps({
         "import_error": f"Failed to import addin_helpers: {exc}\n{traceback.format_exc()}"
-    }))
+    }), file=sys.__stdout__)
     sys.exit(0)
 
 
@@ -225,7 +227,7 @@ finally:
     except OSError:
         pass
 
-print(json.dumps(results, ensure_ascii=False))
+print(json.dumps(results, ensure_ascii=False), file=sys.__stdout__)
 '''
 
 _POLL_LOOP_PROBE = r'''
@@ -235,6 +237,8 @@ import threading
 import traceback
 import types
 
+# Reserve the original stream for the result, including on early import failure.
+sys.stdout = sys.stderr
 addin_dir = sys.argv[1]
 sys.path.insert(0, addin_dir)
 
@@ -266,11 +270,11 @@ errors = []
 try:
     import MouseShellLab as mod
 except Exception as exc:
-    print(json.dumps({"errors": [f"Failed to import MouseShellLab.py: {exc}\n{traceback.format_exc()}"]}))
+    print(json.dumps({"errors": [f"Failed to import MouseShellLab.py: {exc}\n{traceback.format_exc()}"]}), file=sys.__stdout__)
     sys.exit(0)
 
 if not hasattr(mod, "_poll_loop"):
-    print(json.dumps({"errors": ["MouseShellLab.py does not define _poll_loop"]}))
+    print(json.dumps({"errors": ["MouseShellLab.py does not define _poll_loop"]}), file=sys.__stdout__)
     sys.exit(0)
 
 
@@ -317,7 +321,7 @@ def run_fire_scenario(label, fire_impl):
 run_fire_scenario("fire_raises", lambda eid, payload: (_ for _ in ()).throw(RuntimeError("simulated fire failure")))
 run_fire_scenario("fire_returns_false", lambda eid, payload: False)
 
-print(json.dumps({"errors": errors}, ensure_ascii=False))
+print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.__stdout__)
 '''
 
 
@@ -347,6 +351,26 @@ def _check_zip_safe_paths(zf: zipfile.ZipFile) -> List[str]:
         ):
             bad.append(f"Unsafe archive path: {name!r}")
     return bad
+
+
+def _run_probe(source: str, addin_dir: Path, fields: Sequence[str]) -> dict:
+    """Run a bundled-code check and reject incomplete or malformed reports."""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", source, str(addin_dir)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValueError(proc.stderr.strip() or f"No probe result (exit code {proc.returncode})")
+    report = json.loads(proc.stdout)
+    if not isinstance(report, dict):
+        raise ValueError("Expected a JSON object from probe")
+    if "import_error" in report and isinstance(report["import_error"], str):
+        raise ValueError(report["import_error"])
+    for field in fields:
+        errors = report.get(field)
+        if not isinstance(errors, list) or not all(isinstance(e, str) for e in errors):
+            raise ValueError(f"Invalid probe field {field!r}")
+    return report
 
 
 def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EXPECTED_BOARDS) -> List[CheckResult]:
@@ -499,55 +523,34 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
             addin_dir = Path(tmpdir) / BUNDLE_ROOT
 
             # Probe addin_helpers.py
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", _ADDIN_HELPERS_PROBE, str(addin_dir)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
-                err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-                results.append(CheckResult("addin.board_validation", False, "addin_helpers probe failed", [err_msg]))
-                results.append(CheckResult("addin.null_and_malformed_params", False, "addin_helpers probe failed", [err_msg]))
+            try:
+                probe_data = _run_probe(_ADDIN_HELPERS_PROBE, addin_dir, ("board_validation", "null_and_malformed_params"))
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                for check_id in ("addin.board_validation", "addin.null_and_malformed_params"):
+                    results.append(CheckResult(check_id, False, "addin_helpers probe failed", [str(exc)]))
             else:
-                probe_data = json.loads(proc.stdout)
-                if "import_error" in probe_data:
-                    ie = [probe_data["import_error"]]
-                    results.append(CheckResult("addin.board_validation", False, "Could not import addin_helpers.py", ie))
-                    results.append(CheckResult("addin.null_and_malformed_params", False, "Could not import addin_helpers.py", ie))
-                else:
-                    bv_errs = probe_data.get("board_validation") or []
-                    results.append(CheckResult(
-                        "addin.board_validation",
-                        not bv_errs,
-                        "Board ID validation (scyrox_v6 accept + unknown/non-string reject) passed"
-                        if not bv_errs else f"Board ID validation failed ({len(bv_errs)} issue(s))",
-                        bv_errs,
-                    ))
-                    np_errs = probe_data.get("null_and_malformed_params") or []
-                    results.append(CheckResult(
-                        "addin.null_and_malformed_params",
-                        not np_errs,
-                        "Null and malformed JSON parameter handling passed without uncaught exceptions"
-                        if not np_errs else f"Null/malformed param handling failed ({len(np_errs)} issue(s))",
-                        np_errs,
-                    ))
-
+                bv_errs = probe_data["board_validation"]
+                results.append(CheckResult(
+                    "addin.board_validation",
+                    not bv_errs,
+                    "Board ID validation (scyrox_v6 accept + unknown/non-string reject) passed"
+                    if not bv_errs else f"Board ID validation failed ({len(bv_errs)} issue(s))",
+                    bv_errs,
+                ))
+                np_errs = probe_data["null_and_malformed_params"]
+                results.append(CheckResult(
+                    "addin.null_and_malformed_params",
+                    not np_errs,
+                    "Null and malformed JSON parameter handling passed without uncaught exceptions"
+                    if not np_errs else f"Null/malformed param handling failed ({len(np_errs)} issue(s))",
+                    np_errs,
+                ))
             # Probe MouseShellLab.py _poll_loop fireCustomEvent _busy guard
-            proc2 = subprocess.run(
-                [sys.executable, "-I", "-c", _POLL_LOOP_PROBE, str(addin_dir)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc2.returncode != 0 or not proc2.stdout.strip():
-                err_msg = (proc2.stderr or proc2.stdout or f"exit code {proc2.returncode}").strip()
-                results.append(CheckResult("addin.fire_custom_event_busy_guard", False, "_poll_loop probe failed", [err_msg]))
+            try:
+                poll_errs = _run_probe(_POLL_LOOP_PROBE, addin_dir, ("errors",))["errors"]
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                results.append(CheckResult("addin.fire_custom_event_busy_guard", False, "_poll_loop probe failed", [str(exc)]))
             else:
-                poll_data = json.loads(proc2.stdout)
-                poll_errs = poll_data.get("errors") or []
                 results.append(CheckResult(
                     "addin.fire_custom_event_busy_guard",
                     not poll_errs,

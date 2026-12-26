@@ -451,6 +451,35 @@ class TestReleaseZipVerification(unittest.TestCase):
             self.assertIn("zip.safe_paths", res)
             self.assertFalse(res["zip.safe_paths"].passed, f"Expected {bad_name!r} to be rejected")
 
+    def test_probe_logging_does_not_corrupt_cli_output(self):
+        logs = "import atexit\nprint('loading')\natexit.register(print, 'done')\n"
+        zp = _build_synthetic_zip(
+            self.tmp_dir / "logging.zip",
+            addin_helpers_code=logs + FIXED_ADDIN_HELPERS,
+            addin_main_code=logs + FIXED_ADDIN_MAIN,
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = verifier.main([str(zp), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+    def test_invalid_probe_output_is_a_structured_failure(self):
+        from unittest.mock import patch
+
+        zp = _build_synthetic_zip(self.tmp_dir / "bad_output.zip")
+        buf = io.StringIO()
+        with patch.object(verifier, "_ADDIN_HELPERS_PROBE", "print('bad')"), \
+             patch.object(verifier, "_POLL_LOOP_PROBE", "print('[]')"), redirect_stdout(buf):
+            rc = verifier.main([str(zp), "--json"])
+        self.assertEqual(rc, 1)
+        report = json.loads(buf.getvalue())
+        self.assertFalse(report["ok"])
+        failed = {r["check_id"] for r in report["checks"] if not r["passed"]}
+        self.assertEqual(failed, {
+            "addin.board_validation", "addin.null_and_malformed_params", "addin.fire_custom_event_busy_guard",
+        })
+
     def test_cli_exit_codes_and_json_output(self):
         good_zip = _build_synthetic_zip(self.tmp_dir / "good.zip")
         bad_zip = _build_synthetic_zip(self.tmp_dir / "bad.zip", manifest_mode=0o600)
