@@ -406,6 +406,24 @@ class TestReleaseZipVerification(unittest.TestCase):
         res = _by_id(verifier.verify_release_zip(zp))
         self.assertFalse(res["addin.null_and_malformed_params"].passed)
 
+    def test_poll_loop_must_fire_once_for_the_expected_job(self):
+        send = "_app.fireCustomEvent(EVENT_ID, json.dumps(job, ensure_ascii=False))"
+        for label, code in (
+            ("noop", FIXED_ADDIN_MAIN + "\ndef _poll_loop(): pass\n"),
+            ("wrong_job", FIXED_ADDIN_MAIN.replace(send, """_app.fireCustomEvent(EVENT_ID, '{"id":"other"}')""")),
+            ("bad_json", FIXED_ADDIN_MAIN.replace(send, "_app.fireCustomEvent(EVENT_ID, 'bad')")),
+            ("wrong_event", FIXED_ADDIN_MAIN.replace(send, "_app.fireCustomEvent('other', json.dumps(job))")),
+            ("never_busy", FIXED_ADDIN_MAIN.replace("_busy = True", "_busy = False")),
+            ("twice", FIXED_ADDIN_MAIN + "\n_once = _poll_loop\ndef _poll_loop():\n"
+             "    _once()\n    global _stop_event\n    _stop_event = type(_stop_event)()\n    _once()\n"),
+        ):
+            with self.subTest(label=label):
+                zp = _build_synthetic_zip(self.tmp_dir / f"{label}.zip", addin_main_code=code)
+                check = _by_id(verifier.verify_release_zip(zp))["addin.fire_custom_event_busy_guard"]
+                self.assertFalse(check.passed)
+                for scenario in ("fire_raises", "fire_returns_false"):
+                    self.assertTrue(any(scenario in d for d in check.details), check.details)
+
     def test_fire_custom_event_exception_busy_leak_fails(self):
         zp = _build_synthetic_zip(
             self.tmp_dir / "busy_raise_leak.zip",

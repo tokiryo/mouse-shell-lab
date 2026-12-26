@@ -290,17 +290,21 @@ class _OneShotStopEvent:
 
 
 def run_fire_scenario(label, fire_impl):
+    job_id = f"job-{label}"
+    calls = []
+
     class _FakeApp:
         activeDocument = None
 
         def fireCustomEvent(self, event_id, payload):
+            calls.append((event_id, payload, mod._busy))
             return fire_impl(event_id, payload)
 
     reports = []
     mod._app = _FakeApp()
     mod._busy = False
     mod._stop_event = _OneShotStopEvent()
-    mod._http_json = lambda method, path, *args, **kwargs: {"job": {"id": f"job-{label}", "config": {}}}
+    mod._http_json = lambda method, path, *args, **kwargs: {"job": {"id": job_id, "config": {}}}
     if hasattr(mod, "_post_report"):
         mod._post_report = lambda *args, **kwargs: reports.append((args, kwargs))
 
@@ -310,6 +314,20 @@ def run_fire_scenario(label, fire_impl):
         errors.append(f"{label}: _poll_loop raised uncaught {type(exc).__name__}: {exc}")
         return
 
+    if len(calls) != 1:
+        errors.append(f"{label}: expected one fireCustomEvent call for {job_id}, got {len(calls)}")
+        return
+    event_id, payload, was_busy = calls[0]
+    try:
+        job = json.loads(payload)
+    except (TypeError, ValueError):
+        job = None
+    if not isinstance(job, dict) or job.get("id") != job_id:
+        errors.append(f"{label}: fireCustomEvent did not receive {job_id}")
+    if not event_id or event_id != getattr(mod, "EVENT_ID", event_id):
+        errors.append(f"{label}: unexpected event ID {event_id!r}")
+    if not was_busy:
+        errors.append(f"{label}: _busy was not set during fireCustomEvent")
     if mod._busy:
         errors.append(f"{label}: _busy remained True after fireCustomEvent failure")
 
