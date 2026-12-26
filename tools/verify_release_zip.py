@@ -396,9 +396,12 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
                 )
             try:
                 manifest_data = json.loads(zf.read(manifest_path).decode("utf-8"))
-                for key in ("autodeskProduct", "type", "version", "supportedOS"):
-                    if key not in manifest_data:
-                        attr_issues.append(f"{manifest_path}: missing required JSON key {key!r}")
+                if not isinstance(manifest_data, dict):
+                    attr_issues.append(f"{manifest_path}: manifest root must be a JSON object")
+                else:
+                    for key in ("autodeskProduct", "type", "version", "supportedOS"):
+                        if key not in manifest_data:
+                            attr_issues.append(f"{manifest_path}: missing required JSON key {key!r}")
             except Exception as exc:
                 attr_issues.append(f"{manifest_path}: invalid JSON ({exc})")
 

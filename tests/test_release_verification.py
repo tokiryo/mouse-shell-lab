@@ -261,6 +261,7 @@ def _build_synthetic_zip(
     *,
     boards=verifier.EXPECTED_BOARDS,
     manifest_mode: int = 0o100644,
+    manifest_text: str | None = None,
     readme_text: str = GOOD_README,
     include_license: bool = True,
     license_text: str = GOOD_LICENSE,
@@ -271,7 +272,8 @@ def _build_synthetic_zip(
     root = verifier.BUNDLE_ROOT
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         _write_zip_entry(zf, f"{root}/MouseShellLab.py", addin_main_code.encode("utf-8"))
-        _write_zip_entry(zf, f"{root}/MouseShellLab.manifest", GOOD_MANIFEST.encode("utf-8"), mode=manifest_mode)
+        manifest = GOOD_MANIFEST if manifest_text is None else manifest_text
+        _write_zip_entry(zf, f"{root}/MouseShellLab.manifest", manifest.encode("utf-8"), mode=manifest_mode)
         _write_zip_entry(zf, f"{root}/addin_helpers.py", addin_helpers_code.encode("utf-8"))
         _write_zip_entry(zf, f"{root}/README.md", readme_text.encode("utf-8"))
         if include_license:
@@ -342,6 +344,21 @@ class TestReleaseZipVerification(unittest.TestCase):
             "addin.fire_custom_event_busy_guard",
         ):
             self.assertFalse(res[cid].passed, f"Expected {cid} to fail on broken v2.0.0-style archive")
+
+    def test_manifest_requires_json_object(self):
+        keys = ["autodeskProduct", "type", "version", "supportedOS"]
+        for value in (keys, " ".join(keys), None, True, 1):
+            with self.subTest(value=value):
+                zp = _build_synthetic_zip(self.tmp_dir / "bad_root.zip", manifest_text=json.dumps(value))
+                check = _by_id(verifier.verify_release_zip(zp))["zip.manifest_attr"]
+                self.assertFalse(check.passed)
+                self.assertTrue(any("JSON object" in d for d in check.details), check.details)
+
+    def test_manifest_object_still_requires_fields(self):
+        zp = _build_synthetic_zip(self.tmp_dir / "missing_keys.zip", manifest_text="{}")
+        check = _by_id(verifier.verify_release_zip(zp))["zip.manifest_attr"]
+        self.assertFalse(check.passed)
+        self.assertTrue(any("supportedOS" in d for d in check.details), check.details)
 
     def test_manifest_missing_s_ifreg_fails(self):
         zp = _build_synthetic_zip(self.tmp_dir / "bad_manifest.zip", manifest_mode=0o600)
