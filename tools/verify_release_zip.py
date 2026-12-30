@@ -22,6 +22,8 @@ Checks cover all regression items from tokiryo/mouse-shell-lab Issues #1 and #2:
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
 import json
 import os
 import re
@@ -35,6 +37,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, List, Optional, Sequence
 
 BUNDLE_ROOT = "MouseShellLab"
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 EXPECTED_BOARDS = ("op1_8kv2", "mchose_l7", "mchose_l7_wh23", "scyrox_v6")
 REQUIRED_CORE_FILES = (
     f"{BUNDLE_ROOT}/MouseShellLab.py",
@@ -393,7 +396,65 @@ def _run_probe(code: str, addin_dir: Path, keys: Sequence[str]) -> dict[str, Lis
         return {key: [f"Probe failed: {exc}"] for key in keys}
 
 
-def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EXPECTED_BOARDS) -> List[CheckResult]:
+def _read_addin_version_ast(py_source: str) -> Optional[str]:
+    try:
+        tree = ast.parse(py_source)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "ADDIN_VERSION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+    return None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_zip_parity(primary_zip: Path | str, compare_zip: Path | str) -> CheckResult:
+    p1 = Path(primary_zip)
+    p2 = Path(compare_zip)
+    missing = [str(p) for p in (p1, p2) if not p.is_file()]
+    if missing:
+        return CheckResult(
+            "zip.parity",
+            False,
+            "Cannot compare distribution archives (file missing)",
+            [f"Missing archive: {m}" for m in missing],
+        )
+    s1, s2 = p1.stat().st_size, p2.stat().st_size
+    h1, h2 = _sha256_file(p1), _sha256_file(p2)
+    same = (s1 == s2) and (h1 == h2)
+    if same:
+        return CheckResult(
+            "zip.parity",
+            True,
+            f"Distribution archives are byte-identical ({s1} bytes, sha256={h1[:16]}...)",
+            [],
+        )
+    return CheckResult(
+        "zip.parity",
+        False,
+        "Distribution archives differ between release channels",
+        [
+            f"primary: {p1} ({s1} bytes, sha256={h1})",
+            f"compare: {p2} ({s2} bytes, sha256={h2})",
+        ],
+    )
+
+
+def verify_release_zip(
+    zip_path: Path | str,
+    expected_boards: Sequence[str] = EXPECTED_BOARDS,
+    expected_version: Optional[str] = None,
+) -> List[CheckResult]:
     zip_path = Path(zip_path)
     results: List[CheckResult] = []
 
@@ -424,6 +485,7 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
 
         # 2. Manifest & ZIP Unix permission attributes (Issue #2-1)
         attr_issues: List[str] = []
+        manifest_data: Optional[dict] = None
         manifest_path = f"{BUNDLE_ROOT}/MouseShellLab.manifest"
         if manifest_path not in infos:
             attr_issues.append(f"Missing {manifest_path}")
@@ -439,10 +501,11 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
                     f"{manifest_path}: expected mode 0o100644, got {oct(mode)}"
                 )
             try:
-                manifest_data = json.loads(zf.read(manifest_path).decode("utf-8"))
-                if not isinstance(manifest_data, dict):
+                parsed_manifest = json.loads(zf.read(manifest_path).decode("utf-8"))
+                if not isinstance(parsed_manifest, dict):
                     attr_issues.append(f"{manifest_path}: root must be a JSON object")
                 else:
+                    manifest_data = parsed_manifest
                     for key in ("autodeskProduct", "type", "version", "supportedOS"):
                         if key not in manifest_data:
                             attr_issues.append(f"{manifest_path}: missing required JSON key {key!r}")
@@ -472,6 +535,44 @@ def verify_release_zip(zip_path: Path | str, expected_boards: Sequence[str] = EX
             "All ZIP entries have valid Unix regular-file permissions (manifest is 0o100644)"
             if not attr_issues else f"Found {len(attr_issues)} ZIP attribute issue(s)",
             attr_issues,
+        ))
+
+        # 2b. Manifest / ADDIN_VERSION consistency check
+        version_issues: List[str] = []
+        manifest_ver = manifest_data.get("version") if isinstance(manifest_data, dict) else None
+        addin_py_arc = f"{BUNDLE_ROOT}/MouseShellLab.py"
+        addin_ver: Optional[str] = None
+        if addin_py_arc in names:
+            addin_ver = _read_addin_version_ast(zf.read(addin_py_arc).decode("utf-8", errors="replace"))
+            if addin_ver is None:
+                version_issues.append(f"{addin_py_arc}: missing string literal ADDIN_VERSION")
+        if manifest_ver is not None:
+            if not isinstance(manifest_ver, str) or not _SEMVER_RE.match(manifest_ver):
+                version_issues.append(f"{manifest_path}: version {manifest_ver!r} is not valid SemVer (X.Y.Z)")
+            elif addin_ver is not None and manifest_ver != addin_ver:
+                version_issues.append(
+                    f"Version mismatch: {manifest_path} has {manifest_ver!r} but {addin_py_arc} ADDIN_VERSION is {addin_ver!r}"
+                )
+        if expected_version is not None:
+            if manifest_ver != expected_version:
+                version_issues.append(
+                    f"{manifest_path}: expected version {expected_version!r}, got {manifest_ver!r}"
+                )
+            if addin_ver != expected_version:
+                version_issues.append(
+                    f"{addin_py_arc}: expected ADDIN_VERSION {expected_version!r}, got {addin_ver!r}"
+                )
+        results.append(CheckResult(
+            "addin.version_consistency",
+            not version_issues,
+            f"Manifest version and ADDIN_VERSION match ({manifest_ver})"
+            if not version_issues and manifest_ver is not None
+            else (
+                "Version consistency check skipped (manifest invalid)"
+                if not version_issues
+                else f"Version consistency failed ({len(version_issues)} issue(s))"
+            ),
+            version_issues,
         ))
 
         # 3. Bundled README.md check (Issue #2-2)
@@ -653,6 +754,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Also verify repository root metadata (LICENSE, README.md)",
     )
     parser.add_argument(
+        "--expected-version",
+        type=str,
+        default=None,
+        help="Require MouseShellLab.manifest version and ADDIN_VERSION to match this exact SemVer string",
+    )
+    parser.add_argument(
+        "--compare-zip",
+        type=Path,
+        default=None,
+        help="Require zip_path and this second archive (e.g. site/MouseShellLab.zip) to be byte-identical",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Output machine-readable JSON summary",
@@ -661,12 +774,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.zip_path is None and args.repo_root is None:
         parser.error("Specify a zip_path and/or --repo-root.")
+    if args.compare_zip is not None and args.zip_path is None:
+        parser.error("--compare-zip requires zip_path.")
 
     results: List[CheckResult] = []
     if args.repo_root is not None:
         results.extend(verify_repo_files(args.repo_root))
     if args.zip_path is not None:
-        results.extend(verify_release_zip(args.zip_path))
+        results.extend(verify_release_zip(args.zip_path, expected_version=args.expected_version))
+    if args.compare_zip is not None:
+        results.append(verify_zip_parity(args.zip_path, args.compare_zip))
 
     ok = _all_passed(results)
     if args.json:

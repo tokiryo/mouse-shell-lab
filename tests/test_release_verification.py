@@ -472,7 +472,7 @@ class TestReleaseZipVerification(unittest.TestCase):
         self.assertEqual(self._verify_json(addin_helpers_code=helpers, addin_main_code=main), {})
 
     def test_logs_do_not_hide_import_failures(self):
-        code = "print('loading')\nraise RuntimeError('broken import')"
+        code = 'ADDIN_VERSION = "2.1.0"\nprint("loading")\nraise RuntimeError("broken import")'
         failures = self._verify_json(addin_helpers_code=code, addin_main_code=code)
         self.assertEqual(len(failures), 3)
         for details in failures.values():
@@ -553,6 +553,70 @@ class TestReleaseZipVerification(unittest.TestCase):
         self.assertEqual(rc2, 1)
         payload2 = json.loads(buf2.getvalue())
         self.assertFalse(payload2["ok"])
+
+    def test_version_consistency_passes_and_detects_drift_or_bad_semver(self):
+        good_zip = _build_synthetic_zip(self.tmp_dir / "v210.zip")
+        res_ok = _by_id(verifier.verify_release_zip(good_zip, expected_version="2.1.0"))
+        self.assertTrue(res_ok["addin.version_consistency"].passed)
+
+        res_wrong_exp = _by_id(verifier.verify_release_zip(good_zip, expected_version="2.2.0"))
+        self.assertFalse(res_wrong_exp["addin.version_consistency"].passed)
+
+        mismatch_zip = _build_synthetic_zip(
+            self.tmp_dir / "ver_mismatch.zip",
+            addin_main_code=FIXED_ADDIN_MAIN.replace('ADDIN_VERSION = "2.1.0"', 'ADDIN_VERSION = "2.0.0"'),
+        )
+        res_mm = _by_id(verifier.verify_release_zip(mismatch_zip))
+        self.assertFalse(res_mm["addin.version_consistency"].passed)
+
+        bad_semver = json.loads(GOOD_MANIFEST)
+        bad_semver["version"] = "v2.1"
+        bad_semver_zip = _build_synthetic_zip(
+            self.tmp_dir / "bad_semver.zip",
+            manifest_text=json.dumps(bad_semver),
+        )
+        res_bs = _by_id(verifier.verify_release_zip(bad_semver_zip))
+        self.assertFalse(res_bs["addin.version_consistency"].passed)
+
+        no_ver_zip = _build_synthetic_zip(
+            self.tmp_dir / "no_addin_ver.zip",
+            addin_main_code=FIXED_ADDIN_MAIN.replace('ADDIN_VERSION = "2.1.0"', "# no version"),
+        )
+        res_nv = _by_id(verifier.verify_release_zip(no_ver_zip))
+        self.assertFalse(res_nv["addin.version_consistency"].passed)
+
+    def test_compare_zip_parity_pass_and_fail(self):
+        zip_a = _build_synthetic_zip(self.tmp_dir / "dist.zip")
+        zip_b = self.tmp_dir / "site.zip"
+        zip_b.write_bytes(zip_a.read_bytes())
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = verifier.main([
+                str(zip_a),
+                "--compare-zip",
+                str(zip_b),
+                "--expected-version",
+                "2.1.0",
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        checks = {c["check_id"]: c for c in payload["checks"]}
+        self.assertTrue(checks["zip.parity"]["passed"])
+
+        zip_diff = _build_synthetic_zip(
+            self.tmp_dir / "diff.zip",
+            readme_text=GOOD_README + "\ndrift\n",
+        )
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = verifier.main([str(zip_a), "--compare-zip", str(zip_diff), "--json"])
+        self.assertEqual(rc2, 1)
+        payload2 = json.loads(buf2.getvalue())
+        checks2 = {c["check_id"]: c for c in payload2["checks"]}
+        self.assertFalse(checks2["zip.parity"]["passed"])
 
 
 if __name__ == "__main__":
